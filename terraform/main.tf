@@ -88,3 +88,42 @@ resource "aws_athena_workgroup" "main" {
     }
   }
 }
+resource "aws_s3_object" "etl_script" {
+  bucket = aws_s3_bucket.lake["cleaned"].id
+  key    = "scripts/glue_etl_job.py"
+  source = "${path.module}/../batch_pipeline/glue_etl_job.py"
+  etag   = filemd5("${path.module}/../batch_pipeline/glue_etl_job.py")
+}
+
+resource "aws_glue_job" "clean" {
+  name              = "data_cleaning"
+  role_arn          = aws_iam_role.glue.arn
+  glue_version      = "4.0"
+  worker_type       = "G.1X"
+  number_of_workers = 2
+  timeout           = 10
+
+  command {
+    script_location = "s3://${aws_s3_bucket.lake["cleaned"].bucket}/${aws_s3_object.etl_script.key}"
+    python_version  = "3"
+  }
+
+  default_arguments = {
+    "--DATABASE"       = aws_glue_catalog_database.db.name
+    "--CLEANED_BUCKET" = aws_s3_bucket.lake["cleaned"].bucket
+  }
+}
+
+resource "aws_glue_crawler" "cleaned" {
+  name          = "retailpulse-cleaned-crawler"
+  database_name = aws_glue_catalog_database.db.name
+  role          = aws_iam_role.glue.arn
+  table_prefix  = "clean_"
+
+  dynamic "s3_target" {
+    for_each = ["customers", "products", "orders", "order_items"]
+    content {
+      path = "s3://${aws_s3_bucket.lake["cleaned"].bucket}/${s3_target.value}/"
+    }
+  }
+}
