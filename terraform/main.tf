@@ -82,7 +82,7 @@ resource "aws_athena_workgroup" "main" {
   name          = "retailpulse"
   force_destroy = true
   configuration {
-    enforce_workgroup_configuration = true
+    enforce_workgroup_configuration = false
     result_configuration {
       output_location = "s3://${aws_s3_bucket.lake["athena-results"].bucket}/"
     }
@@ -126,4 +126,99 @@ resource "aws_glue_crawler" "cleaned" {
       path = "s3://${aws_s3_bucket.lake["cleaned"].bucket}/${s3_target.value}/"
     }
   }
+}
+resource "aws_iam_role" "sfn" {
+  name = "retailpulse-sfn-role"
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Principal = { Service = "states.amazonaws.com" }
+      Action    = "sts:AssumeRole"
+    }]
+  })
+}
+
+resource "aws_iam_role_policy" "sfn" {
+  name = "retailpulse-sfn-policy"
+  role = aws_iam_role.sfn.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect   = "Allow"
+        Action   = ["glue:StartCrawler", "glue:GetCrawler"]
+        Resource = [aws_glue_crawler.raw.arn, aws_glue_crawler.cleaned.arn]
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["glue:StartJobRun", "glue:GetJobRun", "glue:GetJobRuns", "glue:BatchStopJobRun"]
+        Resource = aws_glue_job.clean.arn
+      }
+    ]
+  })
+}
+
+resource "aws_sfn_state_machine" "pipeline" {
+  name     = "retailpulse-pipeline"
+  role_arn = aws_iam_role.sfn.arn
+
+  definition = jsonencode({
+    Comment = "Raw crawler, then cleaning job, then cleaned crawler"
+    StartAt = "StartRawCrawler"
+    States = {
+      StartRawCrawler = {
+        Type       = "Task"
+        Resource   = "arn:aws:states:::aws-sdk:glue:startCrawler"
+        Parameters = { Name = aws_glue_crawler.raw.name }
+        ResultPath = null
+        Catch      = [{ ErrorEquals = ["States.ALL"], Next = "PipelineFailed" }]
+        Next       = "WaitRaw"
+      }
+      WaitRaw = { Type = "Wait", Seconds = 30, Next = "GetRawCrawler" }
+      GetRawCrawler = {
+        Type       = "Task"
+        Resource   = "arn:aws:states:::aws-sdk:glue:getCrawler"
+        Parameters = { Name = aws_glue_crawler.raw.name }
+        ResultPath = "$.raw"
+        Next       = "IsRawDone"
+      }
+      IsRawDone = {
+        Type    = "Choice"
+        Choices = [{ Variable = "$.raw.Crawler.State", StringEquals = "READY", Next = "RunCleaningJob" }]
+        Default = "WaitRaw"
+      }
+      RunCleaningJob = {
+        Type       = "Task"
+        Resource   = "arn:aws:states:::glue:startJobRun.sync"
+        Parameters = { JobName = aws_glue_job.clean.name }
+        ResultPath = null
+        Catch      = [{ ErrorEquals = ["States.ALL"], Next = "PipelineFailed" }]
+        Next       = "StartCleanedCrawler"
+      }
+      StartCleanedCrawler = {
+        Type       = "Task"
+        Resource   = "arn:aws:states:::aws-sdk:glue:startCrawler"
+        Parameters = { Name = aws_glue_crawler.cleaned.name }
+        ResultPath = null
+        Catch      = [{ ErrorEquals = ["States.ALL"], Next = "PipelineFailed" }]
+        Next       = "WaitCleaned"
+      }
+      WaitCleaned = { Type = "Wait", Seconds = 30, Next = "GetCleanedCrawler" }
+      GetCleanedCrawler = {
+        Type       = "Task"
+        Resource   = "arn:aws:states:::aws-sdk:glue:getCrawler"
+        Parameters = { Name = aws_glue_crawler.cleaned.name }
+        ResultPath = "$.cleaned"
+        Next       = "IsCleanedDone"
+      }
+      IsCleanedDone = {
+        Type    = "Choice"
+        Choices = [{ Variable = "$.cleaned.Crawler.State", StringEquals = "READY", Next = "PipelineSucceeded" }]
+        Default = "WaitCleaned"
+      }
+      PipelineSucceeded = { Type = "Succeed" }
+      PipelineFailed    = { Type = "Fail", Error = "PipelineError", Cause = "A pipeline step failed" }
+    }
+  })
 }
