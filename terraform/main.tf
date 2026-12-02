@@ -222,3 +222,82 @@ resource "aws_sfn_state_machine" "pipeline" {
     }
   })
 }
+resource "aws_sqs_queue" "events_dlq" {
+  name                      = "retailpulse-events-dlq"
+  message_retention_seconds = 345600
+}
+
+resource "aws_sqs_queue" "events" {
+  name                       = "retailpulse-events-queue"
+  visibility_timeout_seconds = 180
+  redrive_policy = jsonencode({
+    deadLetterTargetArn = aws_sqs_queue.events_dlq.arn
+    maxReceiveCount     = 3
+  })
+}
+
+resource "aws_iam_role" "lambda" {
+  name = "retailpulse-lambda-role"
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Principal = { Service = "lambda.amazonaws.com" }
+      Action    = "sts:AssumeRole"
+    }]
+  })
+}
+
+resource "aws_iam_role_policy_attachment" "lambda_logs" {
+  role       = aws_iam_role.lambda.name
+  policy_arn = "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
+}
+
+resource "aws_iam_role_policy" "lambda_sqs_s3" {
+  name = "retailpulse-lambda-sqs-s3"
+  role = aws_iam_role.lambda.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect   = "Allow"
+        Action   = ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes"]
+        Resource = aws_sqs_queue.events.arn
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["s3:PutObject"]
+        Resource = "${aws_s3_bucket.lake["raw"].arn}/stream/*"
+      }
+    ]
+  })
+}
+
+data "archive_file" "processor" {
+  type        = "zip"
+  source_file = "${path.module}/../streaming_pipeline/lambda_consumer.py"
+  output_path = "${path.module}/processor.zip"
+}
+
+resource "aws_lambda_function" "processor" {
+  function_name    = "retailpulse-stream-processor"
+  role             = aws_iam_role.lambda.arn
+  handler          = "lambda_consumer.handler"
+  runtime          = "python3.12"
+  filename         = data.archive_file.processor.output_path
+  source_code_hash = data.archive_file.processor.output_base64sha256
+  timeout          = 30
+
+  environment {
+    variables = {
+      BUCKET = aws_s3_bucket.lake["raw"].bucket
+    }
+  }
+}
+
+resource "aws_lambda_event_source_mapping" "sqs" {
+  event_source_arn                   = aws_sqs_queue.events.arn
+  function_name                      = aws_lambda_function.processor.arn
+  batch_size                         = 100
+  maximum_batching_window_in_seconds = 10
+}
